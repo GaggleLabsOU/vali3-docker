@@ -25,7 +25,9 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 RUN cargo build --release --locked
 
-FROM --platform=$VALI_PLATFORM debian:bookworm-slim
+# trixie ships Wine 10. Go-built validators (vali-xct.exe) need
+# bcryptprimitives.dll, which bookworm's Wine 8 does not have.
+FROM --platform=$VALI_PLATFORM debian:trixie-slim
 
 RUN dpkg --add-architecture i386 \
     && apt-get update \
@@ -46,14 +48,37 @@ COPY vali3/vali-igc.conf ./vali3/vali-igc.conf
 COPY vali3/cgi-bin ./vali3/cgi-bin
 COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
+# .NET validators (vali-xah.exe) need Wine Mono. wineboot installs it from
+# /usr/share/wine/mono when the prefix is created. The version must match
+# the Wine release (Wine 10.0 expects Wine Mono 9.4.0).
+ARG WINE_MONO_VERSION=9.4.0
+# No `ADD --chmod`: the classic (non-BuildKit) builder does not support it.
+ADD https://dl.winehq.org/wine/wine-mono/${WINE_MONO_VERSION}/wine-mono-${WINE_MONO_VERSION}-x86.msi /usr/share/wine/mono/
+
+# vali-xtr.exe is built with Go 1.4, whose 32-bit runtime reserves about
+# 640 MB of contiguous address space at startup. Under Wine 10 the default
+# 2 GB address space has no hole that large, so it panics with "cannot
+# reserve arena virtual address space". Setting the PE large-address-aware
+# flag (0x20 in the COFF Characteristics field) gives it 4 GB. Only this
+# header bit changes; the validator code is untouched.
+RUN f=vali3/cgi-bin/vali-xtr.exe \
+    && pe=$(od -An -t u4 -j 60 -N 4 "$f" | tr -d ' ') \
+    && off=$((pe + 22)) \
+    && ch=$(od -An -t u2 -j "$off" -N 2 "$f" | tr -d ' ') \
+    && new=$((ch | 32)) \
+    && printf "$(printf '\\%03o\\%03o' $((new & 255)) $((new >> 8)))" \
+        | dd of="$f" bs=1 seek="$off" conv=notrunc status=none \
+    && test "$(od -An -t u2 -j "$off" -N 2 "$f" | tr -d ' ')" -eq "$new"
+
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh \
+    && chmod 0644 /usr/share/wine/mono/*.msi \
     && chown -R vali:vali /app
 
 USER vali
 
 ENV WINEPREFIX=/home/vali/.wine \
     WINEDEBUG=-all \
-    WINEDLLOVERRIDES="mscoree,mshtml="
+    WINEDLLOVERRIDES="mshtml="
 
 # Pre-initialize the Wine prefix so container startup is fast. On Docker
 # versions whose seccomp profile blocks Wine's 32-bit socket syscalls (for
